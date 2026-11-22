@@ -47,6 +47,22 @@ public class ParserTest {
     class ExpressionTests {
 
         @Test
+        void testIntegerBounds() {
+            Function function = parseFunc("""
+                    f() returns min: int, max: int {
+                        min = -2147483648;
+                        max = 2147483647;
+                    }
+                    """);
+
+            Block body = assertInstanceOf(Block.class, function.body);
+            Assign min = assertInstanceOf(Assign.class, body.stmts.getFirst());
+            Assign max = assertInstanceOf(Assign.class, body.stmts.getLast());
+            assertEquals(Integer.MIN_VALUE, assertInstanceOf(IntLit.class, min.value).value);
+            assertEquals(Integer.MAX_VALUE, assertInstanceOf(IntLit.class, max.value).value);
+        }
+
+        @Test
         void testPrecedenceMulOverAdd() {
             String code = "f() returns r: int { r = 2 + 3 * 4; }";
             Assign assign = (Assign) ((Block) parseFunc(code).body).stmts.get(0);
@@ -235,6 +251,27 @@ public class ParserTest {
             assertInstanceOf(BinOp.class, q.pred);
             assertEquals("->", ((BinOp) q.pred).op);
         }
+
+        @Test
+        void testParenthesizedCallsInPredicate() {
+            String code = """
+                    f(a: int[]) requires (length(a)) > 0 and ((g(a))) > 0
+                    returns r: int { assert forall (i: int | not ((p(i)))); r = 0; }
+                    """;
+            Function function = assertInstanceOf(Function.class, parseSingle(code));
+
+            BinOp requirement = assertInstanceOf(BinOp.class, function.requires);
+            Compare lengthComparison = assertInstanceOf(Compare.class, requirement.left);
+            Compare functionComparison = assertInstanceOf(Compare.class, requirement.right);
+            assertEquals("length", assertInstanceOf(Call.class, lengthComparison.left).name);
+            assertEquals("g", assertInstanceOf(Call.class, functionComparison.left).name);
+
+            Block body = assertInstanceOf(Block.class, function.body);
+            Assert assertion = assertInstanceOf(Assert.class, body.stmts.getFirst());
+            Quantifier quantifier = assertInstanceOf(Quantifier.class, assertion.pred);
+            UnOp negation = assertInstanceOf(UnOp.class, quantifier.pred);
+            assertEquals("p", assertInstanceOf(FormulaRef.class, negation.operand).name);
+        }
     }
 
     // ==========================================================
@@ -415,6 +452,32 @@ public class ParserTest {
 
     @Nested
     class RecoveryTests {
+
+        @ParameterizedTest
+        @ValueSource(strings = {"r = x", "r = "})
+        void testRecoversFunctionAtTheErrorBoundary(String invalidBody) {
+            String code = "bad(x: int) returns r: int " + invalidBody
+                    + "\ngood(x: int) returns r: int { r = x; }";
+            Parser parser = new Parser(new Lexer(dfa, code).tokenize());
+            Program program = assertInstanceOf(Program.class, parser.parseProgram());
+
+            assertEquals(1, parser.getErrors().size());
+            assertEquals(1, program.items.size());
+            assertEquals("good", assertInstanceOf(Function.class, program.items.getFirst()).name);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"2147483648", "999999999999999999999999999"})
+        void testReportsOutOfRangeLiteralAndKeepsTheNextFunction(String literal) {
+            String code = "bad() returns r: int { r = " + literal + "; }\n"
+                    + "good() returns r: int { r = 1; }";
+            Parser parser = new Parser(new Lexer(dfa, code).tokenize());
+            Program program = assertInstanceOf(Program.class, parser.parseProgram());
+
+            assertEquals(List.of("integer literal out of range at 1:28"), parser.getErrors());
+            assertEquals(1, program.items.size());
+            assertEquals("good", assertInstanceOf(Function.class, program.items.getFirst()).name);
+        }
 
         @Test
         void testParenthesesAndLength() {

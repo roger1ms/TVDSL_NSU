@@ -9,9 +9,6 @@ public class Parser {
     private List<Token> tokens;
     private int pos;
     private final List<String> errors = new ArrayList<>();
-    // Внутри скобок допустимы и выражения, и условия, и предикаты (контракты).
-    // Флаг говорит единственной продукции "(" в parseAtom, что именно разбирать,
-    // поэтому пробный разбор с откатом не нужен.
     private boolean predicateMode = false;
 
     public List<String> getErrors() { return Collections.unmodifiableList(errors); }
@@ -88,20 +85,23 @@ public class Parser {
 
         if (check("INT")) {
             getAndNext();
-            return withPos(new IntLit(Integer.parseInt(t.lexeme)), t);
+            try {
+                return withPos(new IntLit(Integer.parseInt(t.lexeme)), t);
+            } catch (NumberFormatException e) {
+                throw new ParseError("integer literal out of range at " + t.line + ":" + t.col);
+            }
         }
         if (check("MINUS")) {
             getAndNext();
+            if (check("INT") && peek().lexeme.equals("2147483648")) {
+                getAndNext();
+                return withPos(new IntLit(Integer.MIN_VALUE), t);
+            }
             return withPos(new UnOp("-", parseAtom()), t);
         }
         if (check("LPAREN")) {
             getAndNext();
-            // Единственная продукция для "(". Внутри может быть выражение, условие
-            // (requires (x > 0)) или предикат (в контрактах). Разбор самого общего
-            // случая здесь, на нижнем уровне арифметики, снимает необходимость
-            // пробовать альтернативы и откатываться: `+ - * /`, сравнения и
-            // логические операторы продолжаются естественно после ")".
-            AST e = predicateMode ? parsePredicate() : parseCondition();
+            AST e = predicateMode ? parsePredicateExpression() : parseCondition();
             expect("RPAREN");
             return e;
         }
@@ -199,8 +199,7 @@ public class Parser {
             getAndNext();
             return withPos(new BoolLit(false), t);
         }
-        // Скобки обрабатываются в parseAtom как единственная продукция "(", поэтому
-        // здесь отдельный случай с пробным разбором больше не нужен.
+
         return parseComparison();
     }
 
@@ -221,6 +220,10 @@ public class Parser {
     // ============================================================
 
     public AST parsePredicate() {
+        return normalizePredicate(parsePredicateExpression());
+    }
+
+    private AST parsePredicateExpression() {
         boolean saved = predicateMode;
         predicateMode = true;
         try {
@@ -228,6 +231,32 @@ public class Parser {
         } finally {
             predicateMode = saved;
         }
+    }
+
+    private AST normalizePredicate(AST expr) {
+        if (expr instanceof Call call && !call.name.equals("length")) {
+            return copyPosition(new FormulaRef(call.name, call.args), call);
+        }
+        if (expr instanceof UnOp unary && unary.op.equals("not")) {
+            return copyPosition(
+                    new UnOp(unary.op, normalizePredicate(unary.operand)), unary);
+        }
+        if (expr instanceof BinOp binary &&
+                (binary.op.equals("and") || binary.op.equals("or") || binary.op.equals("->"))) {
+            return copyPosition(new BinOp(binary.op,
+                    normalizePredicate(binary.left), normalizePredicate(binary.right)), binary);
+        }
+        if (expr instanceof Quantifier q) {
+            return copyPosition(new Quantifier(q.isForall, q.name, q.varType,
+                    normalizePredicate(q.pred)), q);
+        }
+        return expr;
+    }
+
+    private AST copyPosition(AST replacement, AST original) {
+        replacement.line = original.line;
+        replacement.col = original.col;
+        return replacement;
     }
 
     public AST parsePredImpl() {
@@ -291,18 +320,12 @@ public class Parser {
             expect("LPAREN");
             Param p = parseParam();
             expect("PIPE");
-            AST predicate = parsePredicate();
+            AST predicate = parsePredicateExpression();
             expect("RPAREN");
             return withPos(new Quantifier(isForall, p.name, p.typeName, predicate), startTok);
         }
-        // Скобки и вызовы обрабатываются общим путём через parseComparison/parseAtom
-        // (единственная продукция "("), поэтому пробный разбор с откатом не нужен.
-        Token start = peek();
-        AST comparison = parseComparison();
-        if (comparison instanceof Call call) {
-            return withPos(new FormulaRef(call.name, call.args), start);
-        }
-        return comparison;
+
+        return parseComparison();
     }
 
     // ============================================================
@@ -418,32 +441,32 @@ public class Parser {
     public AST parseProgram() {
         List<AST> items = new ArrayList<>();
         while (!check("EOF")) {
+            int declarationStart = pos;
             try {
                 items.add(isFormulaDefinition() ? parseFormula() : parseFunction());
             } catch (ParseError e) {
                 errors.add(e.getMessage());
                 System.err.println("Syntax Error: " + e.getMessage());
-                int braces = 0;
-                boolean skipped = false;
-
-                while (!check("EOF")) {
-                    if (check("LBRACE")) braces++;
-                    if (check("RBRACE")) braces--;
-
-                    getAndNext();
-                    skipped = true;
-
-                    if (braces <= 0 && check("IDENT")) {
-                        break;
-                    }
-                }
-
-                if (!skipped && !check("EOF")) {
+                pos = declarationStart + 1;
+                while (!check("EOF") && !startsDeclaration()) {
                     getAndNext();
                 }
             }
         }
         return new Program(items);
+    }
+
+    private boolean startsDeclaration() {
+        if (!check("IDENT") || !peek(1).name.equals("LPAREN")) {
+            return false;
+        }
+        if (peek(2).name.equals("RPAREN")) {
+            return switch (peek(3).name) {
+                case "REQUIRES", "RETURNS", "FATARROW" -> true;
+                default -> false;
+            };
+        }
+        return peek(2).name.equals("IDENT") && peek(3).name.equals("COLON");
     }
 
     private boolean isFormulaDefinition() {
