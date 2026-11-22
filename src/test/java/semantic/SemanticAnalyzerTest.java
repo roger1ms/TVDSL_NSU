@@ -49,7 +49,19 @@ public class SemanticAnalyzerTest {
 
         @Test
         void testValidArray() {
-            assertTrue(analyze("f(a: int[], n: int) returns r: int { a[0] = n; r = a[n - 1]; }").isEmpty());
+            assertTrue(analyze("""
+                    f(a: int[], n: int) returns r: int uses copy: int[] {
+                        copy = a;
+                        copy[0] = n;
+                        r = copy[n - 1];
+                    }
+                    """).isEmpty());
+        }
+
+        @Test
+        void testIndexedAssignmentInfersArrayType() {
+            List<String> errors = analyze("f() returns r: int uses a { a[0] = 42; r = a[0]; }");
+            assertTrue(errors.isEmpty(), () -> errors.toString());
         }
 
         @Test
@@ -59,7 +71,13 @@ public class SemanticAnalyzerTest {
 
         @Test
         void testValidControlFlow() {
-            String code = "f(x: int) returns r: int { if (x > 0) { r = 1; } else { r = 2; } while (x > 0) invariant x >= 0 { x = x - 1; } }";
+            String code = """
+                    f(x: int) returns r: int uses i: int {
+                        if (x > 0) { r = 1; } else { r = 2; }
+                        i = x;
+                        while (i > 0) invariant i >= 0 { i = i - 1; }
+                    }
+                    """;
             assertTrue(analyze(code).isEmpty());
         }
 
@@ -68,10 +86,92 @@ public class SemanticAnalyzerTest {
             String code = "f(x: int) requires x > 0 returns r: int ensures r >= x { r = x; }";
             assertTrue(analyze(code).isEmpty());
         }
+
+        @Test
+        void testValidTupleAssignInfersLocalType() {
+            String code = """
+                    pair(buf: int[]) returns a: int[], b: int { a = buf; b = 0; }
+                    f(buf: int[]) returns r: int uses x { x, r = pair(buf); r = x[0]; }
+                    """;
+            List<String> errors = analyze(code);
+            assertTrue(errors.isEmpty(), () -> errors.toString());
+        }
     }
 
     @Nested
     class NegativeTests {
+
+        @Test
+        void testParametersAreReadOnlyForEveryKindOfAssignment() {
+            String code = """
+                    pair() returns a: int, b: int { a = 1; b = 2; }
+                    f(x: int, a: int[], b: int[], y: int) returns r: int uses copy {
+                        x = 1;
+                        a = b;
+                        b[0] = 2;
+                        y, r = pair();
+                        copy = b;
+                        copy[0] = x;
+                        r = copy[0];
+                    }
+                    """;
+
+            List<String> errors = analyze(code);
+            assertEquals(4, errors.size());
+            for (String name : List.of("x", "a", "b", "y")) {
+                assertErrorWithPos(errors, "Cannot assign to read-only parameter '" + name + "'");
+            }
+        }
+
+        @Test
+        void testContractVisibility() {
+            String code = """
+                    f(x: int) requires r > 0 returns r: int ensures t > 0
+                    uses t: int { t = x; r = t; }
+                    """;
+            List<String> errors = analyze(code);
+            assertEquals(2, errors.size());
+            assertErrorWithPos(errors, "Undeclared variable: r");
+            assertErrorWithPos(errors, "Undeclared variable: t");
+        }
+
+        @Test
+        void testWrongTupleArityDoesNotInferLocalType() {
+            String code = """
+                    triple() returns a: int, b: int, c: int { a = 1; b = 2; c = 3; }
+                    f(buf: int[]) returns r: int uses x { x, r = triple(); x = buf; r = x[0]; }
+                    """;
+            List<String> errors = analyze(code);
+            assertEquals(1, errors.size());
+            assertErrorWithPos(errors, "Assignment expects 3 targets, got 2");
+        }
+
+        @Test
+        void testIncompatibleTupleTargetDoesNotInferOtherTarget() {
+            String code = """
+                    pair(buf: int[]) returns a: int, b: int[] { a = 1; b = buf; }
+                    f(buf: int[]) returns r: int uses x { x, r = pair(buf); x = buf; r = x[0]; }
+                    """;
+            List<String> errors = analyze(code);
+            assertEquals(1, errors.size());
+            assertErrorWithPos(errors, "cannot assign int[] to int");
+        }
+
+        @Test
+        void testInvalidIndexedAssignmentDoesNotInferArrayType() {
+            String code = """
+                    f(buf: int[]) returns r: int uses a {
+                        a[buf] = 42;
+                        a[0] = buf;
+                        a = 1;
+                        r = a;
+                    }
+                    """;
+            List<String> errors = analyze(code);
+            assertEquals(2, errors.size());
+            assertErrorWithPos(errors, "Array index must be int, got int[]");
+            assertErrorWithPos(errors, "cannot assign int[] to int");
+        }
 
         @Test
         void testPreviouslySilentErrors() {
@@ -102,6 +202,13 @@ public class SemanticAnalyzerTest {
             assertTrue(analyze("f(a: int[]) returns r: int uses x { x = length(a); r = -x; assert not false; }").isEmpty());
             assertErrorWithPos(analyze("f() returns r: int { r = length(1); }"), "expects int[]");
             assertErrorWithPos(analyze("f() returns r: int uses x { x = 1; x = length(1); }"), "expects int[]");
+        }
+
+        @Test
+        void testBoolAssignmentDoesNotInferLocalType() {
+            List<String> errors = analyze("f() returns r: int uses b { b = (true); b = 1; r = b; }");
+            assertEquals(1, errors.size());
+            assertErrorWithPos(errors, "Cannot assign bool to variable 'b'");
         }
 
         @Test

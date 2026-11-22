@@ -89,9 +89,16 @@ public class SemanticAnalyzer {
 
         for (Param p : func.params) {
             Type type = p.type;
-            Symbol sym = new Symbol(p.name, type);
+            Symbol sym = new Symbol(p.name, type, true);
             if (!symbolTable.define(sym)) {
                 addError(p, "Parameter '" + p.name + "' is already defined");
+            }
+        }
+
+        if (func.requires != null) {
+            Type reqType = visitExpr(func.requires);
+            if (reqType != PrimitiveType.BOOL && reqType != PrimitiveType.ERROR) {
+                addError(func.requires, "Requires condition must be boolean, got " + reqType);
             }
         }
 
@@ -103,6 +110,13 @@ public class SemanticAnalyzer {
             }
         }
 
+        if (func.ensures != null) {
+            Type ensType = visitExpr(func.ensures);
+            if (ensType != PrimitiveType.BOOL && ensType != PrimitiveType.ERROR) {
+                addError(func.ensures, "Ensures condition must be boolean, got " + ensType);
+            }
+        }
+
         for (LocalVar lv : func.uses) {
             Type type = lv.typeName == null ? null : resolveType(lv.typeName, lv);
             lv.type = type;
@@ -111,20 +125,6 @@ public class SemanticAnalyzer {
                 addError(lv, "Local variable '" + lv.name + "' is already defined");
             } else {
                 locals.put(lv, sym);
-            }
-        }
-
-        if (func.requires != null) {
-            Type reqType = visitExpr(func.requires);
-            if (reqType != PrimitiveType.BOOL && reqType != PrimitiveType.ERROR) {
-                addError(func.requires, "Requires condition must be boolean, got " + reqType);
-            }
-        }
-
-        if (func.ensures != null) {
-            Type ensType = visitExpr(func.ensures);
-            if (ensType != PrimitiveType.BOOL && ensType != PrimitiveType.ERROR) {
-                addError(func.ensures, "Ensures condition must be boolean, got " + ensType);
             }
         }
 
@@ -164,41 +164,28 @@ public class SemanticAnalyzer {
         }
 
         else if (statement instanceof TupleAssign tuple) {
-            FunctionType signature = checkFunctionCall(tuple.call);
-            if (signature != null && tuple.targets.size() != signature.returns.size()) {
-                addError(tuple, "Assignment expects " + signature.returns.size()
-                        + " targets, got " + tuple.targets.size());
-            }
-            for (int i = 0; i < tuple.targets.size(); i++) {
-                Ident target = tuple.targets.get(i);
-                Type valueType = signature != null && i < signature.returns.size()
-                        ? signature.returns.get(i) : PrimitiveType.ERROR;
-                Symbol sym = symbolTable.lookup(target.name);
-                if (sym != null && sym.type == null && valueType != PrimitiveType.ERROR) sym.type = valueType;
-                Type targetType;
-                if (sym != null && sym.type == null) {
-                    target.type = PrimitiveType.ERROR;
-                    targetType = PrimitiveType.ERROR;
-                } else targetType = visitExpr(target);
-                if (targetType != PrimitiveType.ERROR && valueType != PrimitiveType.ERROR && targetType != valueType) {
-                    addError(target, "Type mismatch in assignment: cannot assign " + valueType + " to " + targetType);
-                }
-            }
+            visitTupleAssignment(tuple);
         }
 
         else if (statement instanceof Assign assign) {
             Type valueType = visitExpr(assign.value);
             Type targetType;
             if (assign.target instanceof Ident ident) {
-                Symbol sym = symbolTable.lookup(ident.name);
+                Symbol sym = resolveAssignmentTarget(ident);
                 if (sym != null && sym.type == null && valueType != PrimitiveType.ERROR) {
-                    sym.type = valueType;
+                    if (valueType == PrimitiveType.BOOL) {
+                        addError(assign.value, "Cannot assign bool to variable '" + ident.name + "'");
+                    } else {
+                        sym.type = valueType;
+                    }
                 }
-                if (sym != null && sym.type == null) {
-                    assign.target.type = PrimitiveType.ERROR;
-                    targetType = PrimitiveType.ERROR;
-                } else targetType = visitExpr(assign.target);
-            } else {
+                targetType = sym == null || sym.type == null ? PrimitiveType.ERROR : sym.type;
+                ident.type = targetType;
+            }
+            else if (assign.target instanceof Index index) {
+                targetType = visitIndexedAssignmentTarget(index, valueType);
+            }
+            else {
                 targetType = visitExpr(assign.target);
             }
 
@@ -259,8 +246,108 @@ public class SemanticAnalyzer {
         }
     }
 
+    private void visitTupleAssignment(TupleAssign tuple) {
+        FunctionType signature = checkFunctionCall(tuple.call);
+        List<Type> returns = signature == null ? List.of() : signature.returns;
+        boolean valid = signature != null && tuple.targets.size() == returns.size();
+        if (signature != null && !valid) {
+            addError(tuple, "Assignment expects " + returns.size() + " targets, got " + tuple.targets.size());
+        }
+
+        Map<Symbol, Type> pendingTypes = new LinkedHashMap<>();
+        for (int i = 0; i < tuple.targets.size(); i++) {
+            Ident target = tuple.targets.get(i);
+            Symbol symbol = resolveAssignmentTarget(target);
+            if (symbol == null) {
+                target.type = PrimitiveType.ERROR;
+                valid = false;
+                continue;
+            }
+
+            Type expectedType = symbol.type;
+            target.type = expectedType == null ? PrimitiveType.ERROR : expectedType;
+            Type valueType = i < returns.size() ? returns.get(i) : PrimitiveType.ERROR;
+            if (expectedType == PrimitiveType.ERROR || valueType == PrimitiveType.ERROR) {
+                valid = false;
+                continue;
+            }
+
+            if (expectedType == null) {
+                expectedType = pendingTypes.putIfAbsent(symbol, valueType);
+            }
+            if (expectedType != null && expectedType != valueType) {
+                valid = false;
+                addError(target, "Type mismatch in assignment: cannot assign " + valueType + " to " + expectedType);
+            }
+        }
+
+        if (valid) {
+            pendingTypes.forEach((symbol, type) -> symbol.type = type);
+            for (Ident target : tuple.targets) {
+                target.type = symbolTable.lookup(target.name).type;
+            }
+        }
+    }
+
+    private Symbol resolveVariable(Ident ident) {
+        Symbol symbol = symbolTable.lookup(ident.name);
+        if (symbol == null) {
+            addError(ident, "Undeclared variable: " + ident.name);
+            return null;
+        }
+        if (symbol.type instanceof FunctionType || symbol.type instanceof FormulaType) {
+            addError(ident, "Function '" + ident.name + "' cannot be used as a variable");
+            return null;
+        }
+        return symbol;
+    }
+
+    private Symbol resolveAssignmentTarget(Ident ident) {
+        Symbol symbol = resolveVariable(ident);
+        if (symbol != null && symbol.readOnly) {
+            addError(ident, "Cannot assign to read-only parameter '" + ident.name + "'");
+            return null;
+        }
+        return symbol;
+    }
+
+    private Type visitIndexedAssignmentTarget(Index index, Type valueType) {
+        if (!(index.array instanceof Ident array)) {
+            return visitExpr(index);
+        }
+
+        Symbol symbol = resolveAssignmentTarget(array);
+        Type indexType = visitExpr(index.index);
+        if (symbol == null || symbol.type != null) {
+            array.type = symbol == null ? PrimitiveType.ERROR : symbol.type;
+            index.type = checkIndexTypes(index, array.type, indexType);
+            return index.type;
+        }
+
+        Type elementType = checkIndexTypes(index, PrimitiveType.INT_ARRAY, indexType);
+        if (elementType == PrimitiveType.INT && valueType == PrimitiveType.INT) {
+            symbol.type = PrimitiveType.INT_ARRAY;
+            index.array.type = PrimitiveType.INT_ARRAY;
+            index.type = PrimitiveType.INT;
+        } else {
+            index.array.type = PrimitiveType.ERROR;
+            index.type = PrimitiveType.ERROR;
+        }
+        return elementType;
+    }
+
+    private Type checkIndexTypes(Index index, Type arrayType, Type indexType) {
+        if (arrayType != PrimitiveType.INT_ARRAY && arrayType != PrimitiveType.ERROR) {
+            addError(index, "Cannot index non-array type " + arrayType);
+        }
+        if (indexType != PrimitiveType.INT && indexType != PrimitiveType.ERROR) {
+            addError(index, "Array index must be int, got " + indexType);
+        }
+        return arrayType == PrimitiveType.INT_ARRAY && indexType == PrimitiveType.INT
+                ? PrimitiveType.INT : PrimitiveType.ERROR;
+    }
+
     private Type visitExpr(AST expr) {
-        // All visited expressions, including unsuccessful ones, receive an explicit type.
         expr.type = PrimitiveType.ERROR;
         if (expr instanceof IntLit) {
             expr.type = PrimitiveType.INT;
@@ -286,17 +373,12 @@ public class SemanticAnalyzer {
         }
 
         else if (expr instanceof Ident ident) {
-            Symbol sym = symbolTable.lookup(ident.name);
+            Symbol sym = resolveVariable(ident);
             if (sym == null) {
-                addError(ident, "Undeclared variable: " + ident.name);
                 return PrimitiveType.ERROR;
             }
             if (sym.type == null) {
                 addError(ident, "Type of variable '" + ident.name + "' has not been inferred");
-                return PrimitiveType.ERROR;
-            }
-            if (sym.type instanceof FunctionType || sym.type instanceof FormulaType) {
-                addError(ident, "Function '" + ident.name + "' cannot be used as a variable");
                 return PrimitiveType.ERROR;
             }
             expr.type = sym.type;
@@ -343,20 +425,8 @@ public class SemanticAnalyzer {
         }
 
         else if (expr instanceof Index index) {
-            Type arrayType = visitExpr(index.array);
-            Type idxType = visitExpr(index.index);
-
-            if (arrayType != PrimitiveType.INT_ARRAY && arrayType != PrimitiveType.ERROR) {
-                addError(index, "Cannot index non-array type " + arrayType);
-            }
-            if (idxType != PrimitiveType.INT && idxType != PrimitiveType.ERROR) {
-                addError(index, "Array index must be int, got " + idxType);
-            }
-            if (arrayType == PrimitiveType.INT_ARRAY && idxType == PrimitiveType.INT) {
-                expr.type = PrimitiveType.INT;
-                return PrimitiveType.INT;
-            }
-            return PrimitiveType.ERROR;
+            index.type = checkIndexTypes(index, visitExpr(index.array), visitExpr(index.index));
+            return index.type;
         }
 
         else if (expr instanceof Quantifier quant) {
