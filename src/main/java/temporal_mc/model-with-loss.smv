@@ -1,0 +1,49 @@
+MODULE main
+
+VAR
+    len : 0..6;
+    added : 0..6;
+    removed : 0..6;
+
+IVAR
+    action : {enqueue, dequeue, finish};
+
+DEFINE
+    capacity := 5;
+    total := 6;
+
+    can_enqueue := added < total;
+    can_dequeue := len > 0 & removed < total;
+    enqueue_now := action = enqueue & can_enqueue;
+    dequeue_now := action = dequeue & can_dequeue;
+
+TRANS
+    enqueue_now | dequeue_now | (action = finish & !can_enqueue & !can_dequeue)
+
+ASSIGN
+    init(len) := 0;
+    init(added) := 0;
+    init(removed) := 0;
+
+    next(len) := case
+        enqueue_now & len < capacity : len + 1;
+        dequeue_now : len - 1;
+        TRUE : len;
+    esac;
+
+    next(added) := case
+        enqueue_now : added + 1;
+        TRUE : added;
+    esac;
+
+    next(removed) := case
+        dequeue_now : removed + 1;
+        TRUE : removed;
+    esac;
+
+SPEC EF (len = capacity & added < total)
+LTLSPEC G (0 <= len & len <= capacity)
+LTLSPEC G (added = len + removed)
+LTLSPEC G ((len = 0) -> (action != dequeue))
+LTLSPEC F (removed = total)
+LTLSPEC G ((len > 0) -> F (len = 0))
